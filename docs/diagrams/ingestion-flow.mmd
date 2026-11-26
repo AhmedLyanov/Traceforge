@@ -1,0 +1,15 @@
+sequenceDiagram
+  participant App as Instrumented Node.js app
+  participant SDK as OpenTelemetry SDK
+  participant OTel as OTel Collector
+  participant CH as ClickHouse
+  participant TF as Traceforge query layer
+  App->>SDK: HTTP request enters app
+  SDK->>SDK: Create/continue trace and spans
+  SDK->>OTel: Export spans via OTLP
+  OTel->>OTel: Receive, batch, process
+  OTel->>CH: Export trace records
+  TF->>CH: Query by time range or Trace ID
+  CH-->>TF: Span records
+  TF->>TF: Reconstruct hierarchy and timeline data
+  TF-->>App: Rendered through dashboard (developer view)

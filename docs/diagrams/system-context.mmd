@@ -1,0 +1,8 @@
+flowchart TD
+  DEV[Developer] --> APP[Instrumented application]
+  APP -->|OTLP| COL[OpenTelemetry Collector]
+  COL -->|Exporter| CH[(ClickHouse)]
+  DEV --> UI[Traceforge Dashboard]
+  UI --> API[Next.js server-side query layer]
+  API --> CH
+  PG[(PostgreSQL - later)] -. project metadata .-> API

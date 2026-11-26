@@ -1,0 +1,5 @@
+flowchart TD
+  ROOT[HTTP POST /api/orders\nRoot Span] --> VALIDATE[Validate Order]
+  ROOT --> DB[Database Query]
+  ROOT --> PAYMENT[Payment Authorization]
+  ROOT --> SAVE[Save Order]
