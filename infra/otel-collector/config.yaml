@@ -1,0 +1,53 @@
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+
+      http:
+        endpoint: 0.0.0.0:4318
+
+exporters:
+  clickhouse:
+    endpoint: tcp://clickhouse:9000?dial_timeout=10s
+
+    database: otel
+
+    username: ${env:CLICKHOUSE_USER}
+    password: ${env:CLICKHOUSE_PASSWORD}
+
+    traces_table_name: otel_traces
+
+    create_schema: true
+    async_insert: false
+    timeout: 10s
+
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 1000
+
+      batch:
+        min_size: 1
+        flush_timeout: 1s
+
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 5s
+      max_elapsed_time: 30s
+
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces:
+      receivers:
+        - otlp
+
+      exporters:
+        - clickhouse
+        - debug
+
