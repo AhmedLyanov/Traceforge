@@ -2,6 +2,20 @@
 import "server-only";
 
 import { clickhouse } from "@/lib/clickhouse";
+import {
+  sanitizeTelemetryAttributes,
+  sanitizeTelemetryText,
+} from "@/lib/telemetry/sanitize";
+import {
+  buildTraceSearchResult,
+  resolveTracePagination,
+} from "@/lib/traces/trace-search";
+
+export interface TraceSpanEvent {
+  timestamp: string;
+  name: string;
+  attributes: Record<string, string>;
+}
 
 export interface TraceSpan {
   traceId: string;
@@ -20,6 +34,7 @@ export interface TraceSpan {
 
   resourceAttributes: Record<string, string>;
   attributes: Record<string, string>;
+  events: TraceSpanEvent[];
 }
 
 export interface TraceListItem {
@@ -53,7 +68,36 @@ export interface TraceSearchResult {
   totalPages: number;
 }
 
+export interface ServiceSummary {
+  serviceName: string;
+  totalTraces: number;
+  totalSpans: number;
+  errorCount: number;
+  averageDurationNs: string;
+  lastSeen: string;
+}
+
+export interface ErrorGroup {
+  category: "exception" | "span" | "http";
+  errorType: string;
+  message: string;
+  serviceName: string;
+  occurrences: number;
+  latestOccurrence: string;
+  representativeTraceId: string;
+}
+
+interface ClickHouseTraceSpanRow
+  extends Omit<TraceSpan, "events"> {
+  eventTimestamps: string[];
+  eventNames: string[];
+  eventAttributes: Record<string, string>[];
+}
+
 export class TraceRepository {
+  /**
+   * Retrieve all spans belonging to a specific trace.
+   */
   async findSpansByTraceId(traceId: string): Promise<TraceSpan[]> {
     if (!traceId.trim()) {
       throw new Error("Trace ID is required");
@@ -77,7 +121,11 @@ export class TraceRepository {
           StatusMessage AS statusMessage,
 
           ResourceAttributes AS resourceAttributes,
-          SpanAttributes AS attributes
+          SpanAttributes AS attributes,
+
+          Events.Timestamp AS eventTimestamps,
+          Events.Name AS eventNames,
+          Events.Attributes AS eventAttributes
 
         FROM otel.otel_traces
 
@@ -91,9 +139,55 @@ export class TraceRepository {
       format: "JSONEachRow",
     });
 
-    return result.json<TraceSpan>();
+    const rows = await result.json<ClickHouseTraceSpanRow>();
+
+    return rows.map((row) => {
+      const eventCount = Math.max(
+        row.eventNames?.length ?? 0,
+        row.eventTimestamps?.length ?? 0,
+        row.eventAttributes?.length ?? 0,
+      );
+
+      const events: TraceSpanEvent[] = Array.from(
+        { length: eventCount },
+        (_, index) => ({
+          timestamp: row.eventTimestamps?.[index] ?? "",
+          name: sanitizeTelemetryText(
+            row.eventNames?.[index] ?? "Unknown event",
+          ),
+          attributes: sanitizeTelemetryAttributes(
+            row.eventAttributes?.[index],
+          ),
+        }),
+      );
+
+      return {
+        traceId: row.traceId,
+        spanId: row.spanId,
+        parentSpanId: row.parentSpanId,
+
+        name: sanitizeTelemetryText(row.name),
+        kind: sanitizeTelemetryText(row.kind),
+        serviceName: sanitizeTelemetryText(row.serviceName),
+
+        startTime: row.startTime,
+        durationNs: row.durationNs,
+
+        statusCode: row.statusCode,
+        statusMessage: sanitizeTelemetryText(row.statusMessage),
+
+        resourceAttributes: sanitizeTelemetryAttributes(
+          row.resourceAttributes,
+        ),
+        attributes: sanitizeTelemetryAttributes(row.attributes),
+        events,
+      };
+    });
   }
 
+  /**
+   * Retrieve available service names for Explorer filters.
+   */
   async findServiceNames(): Promise<string[]> {
     const result = await clickhouse.query({
       query: `
@@ -105,17 +199,211 @@ export class TraceRepository {
         WHERE ServiceName != ''
 
         ORDER BY serviceName ASC
-
-        LIMIT 100
       `,
       format: "JSONEachRow",
     });
 
     const rows = await result.json<{ serviceName: string }>();
 
-    return rows.map((row) => row.serviceName);
+    return rows.map((row) =>
+      sanitizeTelemetryText(row.serviceName),
+    );
   }
 
+  async findServices(serviceName?: string): Promise<ServiceSummary[]> {
+    const serviceFilter =
+      serviceName === undefined
+        ? ""
+        : "AND ServiceName = {serviceName:String}";
+
+    const result = await clickhouse.query({
+      query: `
+        SELECT
+          ServiceName AS serviceName,
+          uniqExact(TraceId) AS totalTraces,
+          count() AS totalSpans,
+          uniqExactIf(
+            TraceId,
+            StatusCode = 'Error'
+            OR arrayExists(
+              eventName -> eventName = 'exception',
+              Events.Name
+            )
+            OR (
+              ParentSpanId = ''
+              AND toInt32OrZero(
+                SpanAttributes['http.response.status_code']
+              ) >= 400
+            )
+          ) AS errorCount,
+          toString(ifNull(
+            avgIf(
+              toFloat64(Duration),
+              SpanKind = 'Server' OR ParentSpanId = ''
+            ),
+            0
+          )) AS averageDurationNs,
+          toString(max(Timestamp)) AS lastSeen
+        FROM otel.otel_traces
+        WHERE ServiceName != ''
+        ${serviceFilter}
+        GROUP BY ServiceName
+        ORDER BY totalTraces DESC, serviceName ASC
+      `,
+      query_params:
+        serviceName === undefined ? undefined : { serviceName },
+      format: "JSONEachRow",
+    });
+
+    const rows = await result.json<
+      Omit<
+        ServiceSummary,
+        "totalTraces" | "totalSpans" | "errorCount"
+      > & {
+        totalTraces: string;
+        totalSpans: string;
+        errorCount: string;
+      }
+    >();
+
+    return rows.map((row) => ({
+      serviceName: sanitizeTelemetryText(row.serviceName),
+      totalTraces: Number(row.totalTraces),
+      totalSpans: Number(row.totalSpans),
+      errorCount: Number(row.errorCount),
+      averageDurationNs: row.averageDurationNs || "0",
+      lastSeen: row.lastSeen,
+    }));
+  }
+
+  async findServiceSummary(
+    serviceName: string,
+  ): Promise<ServiceSummary | null> {
+    return (await this.findServices(serviceName))[0] ?? null;
+  }
+
+  async findErrorGroups(limit = 100): Promise<ErrorGroup[]> {
+    const result = await clickhouse.query({
+      query: `
+        WITH error_records AS (
+          SELECT
+            TraceId AS traceId,
+            ServiceName AS serviceName,
+            'exception' AS category,
+            if(
+              empty(eventAttributes['exception.type']),
+              'Exception',
+              eventAttributes['exception.type']
+            ) AS errorType,
+            if(
+              empty(eventAttributes['exception.message']),
+              'Exception event without a message',
+              eventAttributes['exception.message']
+            ) AS message,
+            eventTimestamp AS occurrenceTime
+          FROM otel.otel_traces
+          ARRAY JOIN
+            Events.Name AS eventName,
+            Events.Timestamp AS eventTimestamp,
+            Events.Attributes AS eventAttributes
+          WHERE eventName = 'exception'
+
+          UNION ALL
+
+          SELECT
+            TraceId AS traceId,
+            ServiceName AS serviceName,
+            'span' AS category,
+            'Span status error' AS errorType,
+            if(
+              empty(StatusMessage),
+              'Span marked as error',
+              StatusMessage
+            ) AS message,
+            Timestamp AS occurrenceTime
+          FROM otel.otel_traces
+          WHERE
+            StatusCode = 'Error'
+            AND NOT arrayExists(
+              eventName -> eventName = 'exception',
+              Events.Name
+            )
+
+          UNION ALL
+
+          SELECT
+            TraceId AS traceId,
+            ServiceName AS serviceName,
+            'http' AS category,
+            concat('HTTP ', toString(statusCode)) AS errorType,
+            concat(
+              'HTTP ',
+              toString(statusCode),
+              if(empty(route), '', concat(' ', route))
+            ) AS message,
+            Timestamp AS occurrenceTime
+          FROM (
+            SELECT
+              TraceId,
+              ServiceName,
+              Timestamp,
+              toInt32OrZero(
+                SpanAttributes['http.response.status_code']
+              ) AS statusCode,
+              SpanAttributes['url.path'] AS route
+            FROM otel.otel_traces
+            WHERE ParentSpanId = ''
+          )
+          WHERE statusCode >= 400
+        )
+        SELECT
+          category,
+          errorType,
+          message,
+          serviceName,
+          count() AS occurrences,
+          toString(max(occurrenceTime)) AS latestOccurrence,
+          argMax(
+            traceId,
+            tuple(occurrenceTime, traceId)
+          ) AS representativeTraceId
+        FROM error_records
+        GROUP BY category, errorType, message, serviceName
+        ORDER BY
+          occurrences DESC,
+          latestOccurrence DESC,
+          serviceName ASC,
+          errorType ASC,
+          message ASC
+        LIMIT {limit:UInt32}
+      `,
+      query_params: {
+        limit: Math.min(Math.max(Math.floor(limit), 1), 500),
+      },
+      format: "JSONEachRow",
+    });
+
+    const rows = await result.json<
+      Omit<ErrorGroup, "occurrences"> & {
+        occurrences: string;
+      }
+    >();
+
+    return rows.map((row) => ({
+      category: row.category,
+      errorType: sanitizeTelemetryText(row.errorType),
+      message: sanitizeTelemetryText(row.message),
+      serviceName: sanitizeTelemetryText(row.serviceName),
+      occurrences: Number(row.occurrences),
+      latestOccurrence: row.latestOccurrence,
+      representativeTraceId: row.representativeTraceId,
+    }));
+  }
+
+  /**
+   * Search and paginate traces.
+   * Filtering and aggregation happen inside ClickHouse.
+   */
   async searchTraces(
     filters: TraceSearchFilters,
   ): Promise<TraceSearchResult> {
@@ -163,6 +451,8 @@ export class TraceRepository {
             Timestamp,
             ParentSpanId = ''
           ) AS httpStatusCode,
+
+          countIf(StatusCode = 'Error') > 0 AS hasErrorSpan,
 
           min(Timestamp) AS startedAtRaw,
 
@@ -230,7 +520,10 @@ export class TraceRepository {
 
           OR (
             {status:String} = 'error'
-            AND toInt32OrZero(httpStatusCode) >= 400
+            AND (
+              toInt32OrZero(httpStatusCode) >= 400
+              OR hasErrorSpan
+            )
           )
 
           OR httpStatusCode = {status:String}
@@ -269,13 +562,11 @@ export class TraceRepository {
 
     const total = Number(countRows[0]?.total ?? 0);
 
-    const totalPages = Math.max(
-      1,
-      Math.ceil(total / pageSize),
+    const pagination = resolveTracePagination(
+      total,
+      requestedPage,
+      pageSize,
     );
-
-    const page = Math.min(requestedPage, totalPages);
-    const offset = (page - 1) * pageSize;
 
     const dataResult = await clickhouse.query({
       query: `
@@ -296,7 +587,7 @@ export class TraceRepository {
 
         ${where}
 
-        ORDER BY startedAtRaw DESC
+        ORDER BY startedAtRaw DESC, traceId DESC
 
         LIMIT {limit:UInt32}
         OFFSET {offset:UInt64}
@@ -304,20 +595,22 @@ export class TraceRepository {
       query_params: {
         ...queryParams,
         limit: pageSize,
-        offset,
+        offset: pagination.offset,
       },
       format: "JSONEachRow",
     });
 
-    const traces = await dataResult.json<TraceListItem>();
+    const traces = (
+      await dataResult.json<TraceListItem>()
+    ).map((trace) => ({
+      ...trace,
+      serviceName: sanitizeTelemetryText(trace.serviceName),
+      rootSpanName: sanitizeTelemetryText(trace.rootSpanName),
+      httpMethod: sanitizeTelemetryText(trace.httpMethod),
+      httpRoute: sanitizeTelemetryText(trace.httpRoute),
+    }));
 
-    return {
-      traces,
-      total,
-      page,
-      limit: pageSize,
-      totalPages,
-    };
+    return buildTraceSearchResult(traces, total, pagination);
   }
 }
 

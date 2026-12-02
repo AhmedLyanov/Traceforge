@@ -1,7 +1,6 @@
 
-import "server-only";
-
 import type { TraceSpanNode } from "@/lib/traces/build-trace-tree";
+import type { TraceSpanEvent } from "@/lib/repositories/trace.repository";
 
 export interface WaterfallRow {
   traceId: string;
@@ -11,17 +10,21 @@ export interface WaterfallRow {
   name: string;
   kind: string;
   serviceName: string;
+
   statusCode: string;
+  statusMessage: string;
 
   startTime: string;
   durationNs: string;
 
-  // Position relative to the beginning of the trace.
   startOffsetNs: string;
   endOffsetNs: string;
 
-  // Nesting level in the trace tree.
   depth: number;
+
+  resourceAttributes: Record<string, string>;
+  attributes: Record<string, string>;
+  events: TraceSpanEvent[];
 
   relationshipIssue?: "missing-parent" | "cycle";
 }
@@ -33,14 +36,6 @@ export interface WaterfallResult {
   rows: WaterfallRow[];
 }
 
-/**
- * Converts ClickHouse DateTime64(9) string into Unix nanoseconds.
- *
- * Example:
- * 2026-11-26 18:51:23.117000000
- *
- * We use BigInt to preserve nanosecond precision.
- */
 function timestampToNanoseconds(timestamp: string): bigint {
   const match =
     /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?$/.exec(
@@ -62,7 +57,7 @@ function timestampToNanoseconds(timestamp: string): bigint {
     fraction = "",
   ] = match;
 
-  const numericParts = [
+  const [y, m, d, h, min, s] = [
     year,
     month,
     day,
@@ -70,8 +65,6 @@ function timestampToNanoseconds(timestamp: string): bigint {
     minute,
     second,
   ].map(Number);
-
-  const [y, m, d, h, min, s] = numericParts;
 
   const epochMilliseconds = Date.UTC(
     y,
@@ -88,7 +81,6 @@ function timestampToNanoseconds(timestamp: string): bigint {
 
   const date = new Date(epochMilliseconds);
 
-  // Reject invalid calendar dates instead of silently normalizing them.
   if (
     date.getUTCFullYear() !== y ||
     date.getUTCMonth() !== m - 1 ||
@@ -118,20 +110,21 @@ interface InternalRow {
   endNs: bigint;
 }
 
-/**
- * Converts a hierarchical trace into a flat list
- * suitable for rendering a Waterfall Timeline.
- */
 export function buildWaterfall(
   roots: TraceSpanNode[],
 ): WaterfallResult {
   const internalRows: InternalRow[] = [];
+  const pendingNodes = roots
+    .slice()
+    .reverse()
+    .map((node) => ({ node, depth: 0 }));
 
-  // 1. Flatten the tree while preserving its hierarchy depth.
-  function collect(
-    node: TraceSpanNode,
-    depth: number,
-  ): void {
+  while (pendingNodes.length > 0) {
+    const current = pendingNodes.pop();
+
+    if (!current) continue;
+
+    const { node, depth } = current;
     const startNs = timestampToNanoseconds(node.startTime);
     const durationNs = BigInt(node.durationNs);
 
@@ -147,16 +140,14 @@ export function buildWaterfall(
       endNs: startNs + durationNs,
     });
 
-    for (const child of node.children) {
-      collect(child, depth + 1);
+    for (let index = node.children.length - 1; index >= 0; index--) {
+      pendingNodes.push({
+        node: node.children[index],
+        depth: depth + 1,
+      });
     }
   }
 
-  for (const root of roots) {
-    collect(root, 0);
-  }
-
-  // 2. Handle an empty trace.
   if (internalRows.length === 0) {
     return {
       traceStartTime: "",
@@ -166,7 +157,6 @@ export function buildWaterfall(
     };
   }
 
-  // 3. Find the earliest start and latest end.
   let traceStartNs = internalRows[0].startNs;
   let traceEndNs = internalRows[0].endNs;
   let traceStartTime = internalRows[0].node.startTime;
@@ -182,7 +172,6 @@ export function buildWaterfall(
     }
   }
 
-  // 4. Calculate relative positions for every span.
   const rows: WaterfallRow[] = internalRows.map(
     ({ node, depth, startNs, durationNs, endNs }) => ({
       traceId: node.traceId,
@@ -192,7 +181,9 @@ export function buildWaterfall(
       name: node.name,
       kind: node.kind,
       serviceName: node.serviceName,
+
       statusCode: node.statusCode,
+      statusMessage: node.statusMessage,
 
       startTime: node.startTime,
       durationNs: durationNs.toString(),
@@ -201,6 +192,10 @@ export function buildWaterfall(
       endOffsetNs: (endNs - traceStartNs).toString(),
 
       depth,
+
+      resourceAttributes: node.resourceAttributes,
+      attributes: node.attributes,
+      events: node.events,
 
       ...(node.relationshipIssue
         ? { relationshipIssue: node.relationshipIssue }

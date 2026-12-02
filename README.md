@@ -1,91 +1,174 @@
 # Traceforge
 
-**A developer-focused, self-hosted trace explorer.**
+Traceforge is a self-hosted, single-tenant OpenTelemetry trace explorer for
+developers. Instrumented applications send OTLP traces to an OpenTelemetry
+Collector; the Collector stores spans in ClickHouse; the Next.js application
+provides trace, service, and error exploration.
 
-Traceforge helps developers understand how a request moves through an application: which operations ran, how long they took, where errors occurred, and how individual spans relate to one another.
+Traceforge is an observability system, not a reverse proxy. Application HTTP
+traffic never passes through Traceforge.
 
-> **Current stage:** architecture and telemetry proof of concept. The repository intentionally starts documentation-first. The first implementation milestone is a working OTLP → OpenTelemetry Collector → ClickHouse pipeline, not a mock dashboard.
+## Current MVP
 
-## Product direction
+- OTLP trace ingestion through OpenTelemetry Collector Contrib.
+- ClickHouse-backed Trace Explorer with search, filters, pagination, and
+  health-check exclusion by default.
+- Trace details with span hierarchy, waterfall timing, attributes, resources,
+  status and exception events.
+- Services Explorer with live telemetry-derived counts and recent traces.
+- Error Intelligence grouped by exception, error span, and failed HTTP status.
+- Node.js demo service and automated processing/validation tests.
 
-The first release is **Mini Trace Explorer**, a focused tracing tool rather than a complete observability suite.
+This is a self-hosted single-tenant MVP, not a hardened public service. See
+[deployment and security limits](#deployment-and-security) before exposing any
+endpoint.
 
-### MVP goals
+## Architecture
 
-- Receive distributed traces through the OpenTelemetry Protocol (OTLP).
-- Store trace spans in ClickHouse.
-- Find traces by time range, service, operation, status, and Trace ID.
-- Inspect a trace as a parent/child span tree and a waterfall timeline.
-- Inspect span attributes, events, and status details.
-- Show basic request-volume and latency summaries.
-- Run locally with Docker Compose.
-
-### Explicit non-goals for the MVP
-
-- Full logs and metrics products.
-- Alerting and incident management.
-- AI-generated root-cause analysis.
-- Multi-tenant hosted SaaS, billing, and team permissions.
-- Kubernetes deployment, Kafka, Redis, or a custom telemetry collector.
-- Replacing mature production observability platforms.
-
-## Planned architecture
-
-```mermaid
-flowchart TD
-  A[Instrumented applications\nNode.js first; other SDKs later] -->|OTLP| B[OpenTelemetry Collector Contrib]
-  B --> C[(ClickHouse\ntrace spans)]
-  C --> D[Next.js server-side query layer]
-  D --> E[Traceforge UI\nTrace list · Waterfall · Span details]
-  F[(PostgreSQL\nprojects and configuration)] -. later .-> D
+```text
+Instrumented app --OTLP--> OTel Collector --traces--> ClickHouse
+                                                      ^
+                                                      |
+                               Next.js UI/API --------+
 ```
 
-- **Next.js + TypeScript:** dashboard, server-side API/query layer, and application logic.
-- **OpenTelemetry SDKs:** instrumentation inside the applications being observed.
-- **OpenTelemetry Collector Contrib:** receives and forwards telemetry; Traceforge does not implement its own collector.
-- **ClickHouse:** telemetry storage and analytical queries.
-- **PostgreSQL:** deferred until persistent project/user/configuration management is required.
-- **Docker Compose:** local development and demonstration environment.
+The local Compose stack contains ClickHouse, the OpenTelemetry Collector, and
+the demo Node.js service. Next.js runs separately during development, or as an
+optional Compose service for a packaged self-hosted deployment.
 
-The ClickHouse exporter in the OpenTelemetry Collector Contrib distribution must be validated in a small proof of concept before the ingestion path is treated as accepted. Its maturity, supported signals, and configuration are version-sensitive.
+## Requirements
 
-## Getting started
+- Docker Compose v2 for the telemetry stack.
+- Node.js 26 and npm for web development and the demo service.
 
-The repository is currently a planning baseline. Start with:
+## Run locally
 
-1. [`docs/product/vision.md`](docs/product/vision.md)
-2. [`docs/product/mvp-scope.md`](docs/product/mvp-scope.md)
-3. [`docs/architecture/TAS.md`](docs/architecture/TAS.md)
-4. [`docs/roadmap.md`](docs/roadmap.md)
+1. Configure the local ClickHouse credentials:
 
-Then complete the telemetry proof of concept described in [`docs/data/clickhouse-poc.md`](docs/data/clickhouse-poc.md).
+   ```sh
+   cp .env.example .env
+   ```
 
-## Documentation map
+   Change the example password before use. The `.env` file is ignored by git.
 
-| Document | Purpose |
-|---|---|
-| `docs/product/vision.md` | Product purpose and intended users |
-| `docs/product/mvp-scope.md` | First-release boundaries and acceptance criteria |
-| `docs/architecture/TAS.md` | Technical architecture specification |
-| `docs/architecture/decisions/` | Architecture Decision Records (ADRs) |
-| `docs/data/span-model.md` | Trace and Span concepts used by the product |
-| `docs/data/clickhouse-poc.md` | First technical validation experiment |
-| `docs/api/query-api-draft.md` | Initial read API contract draft |
-| `docs/diagrams/` | Mermaid architecture and flow diagrams |
-| `docs/roadmap.md` | Milestones and completion gates |
+2. Start ClickHouse, Collector, and demo app:
 
-## Principles
+   ```sh
+   docker compose up -d --build
+   ```
 
-1. **Instrument standards, own the experience.** Use OpenTelemetry for telemetry generation and transport; build Traceforge's query, reconstruction, and exploration experience.
-2. **One real vertical slice at a time.** A working end-to-end pipeline is more valuable than disconnected screens.
-3. **Keep the architecture small.** Start as a modular monolith. Split services only when a measured constraint justifies it.
-4. **Make data handling safe.** Do not collect secrets or personal data by default. Treat telemetry attributes as potentially sensitive.
-5. **Validate assumptions.** Keep proposed decisions visible until a proof of concept confirms them.
+3. Configure the Next.js ClickHouse connection:
 
-## Status
+   ```sh
+   cp apps/web/.env.example apps/web/.env.local
+   ```
 
-Early design. No production-readiness or compatibility guarantees yet.
+   Set the same `CLICKHOUSE_USER` and `CLICKHOUSE_PASSWORD` values used in the
+   root `.env`. For a local web process, `CLICKHOUSE_URL` should remain
+   `http://localhost:8123`.
 
-## License
+4. Start the dashboard on port 3001:
 
-License: not yet selected. Do not assume this repository is open for redistribution until a license is added.
+   ```sh
+   cd apps/web
+   npm ci
+   npm run dev -- --port 3001
+   ```
+
+   Open [http://localhost:3001](http://localhost:3001). The demo service listens
+   on port 3000; ClickHouse HTTP listens on 8123; OTLP HTTP and gRPC listen on
+   4318 and 4317.
+
+5. Generate sample traces:
+
+   ```sh
+   curl http://localhost:3000/demo/workflow
+   curl http://localhost:3000/demo/slow
+   curl http://localhost:3000/demo/error
+   ```
+
+   Find traces at `/traces`, services at `/services`, and error groups at
+   `/errors`.
+
+## External Node.js application
+
+Read [the Node.js integration guide](docs/integrations/nodejs.md) for SDK
+packages, initialization order, auto-instrumentation, manual spans, context
+propagation, and Docker networking.
+
+For an application running directly on the same host as the local stack, the
+OTLP/HTTP traces endpoint is:
+
+```text
+http://localhost:4318/v1/traces
+```
+
+For an application container on the same Compose network, use:
+
+```text
+http://otel-collector:4318/v1/traces
+```
+
+## Deployment and security
+
+- Compose publishes ClickHouse, Collector, demo, and optional web ports only on
+  `127.0.0.1`. Do not change these bindings to public interfaces as-is.
+- The Collector receiver has no ingestion authentication or TLS. It is suitable
+  only for local development or a trusted private network.
+- Remote ingestion requires a separately configured TLS-terminating gateway
+  with authentication, endpoint restrictions, request-size limits, rate
+  controls, and credential rotation. Traceforge does not implement or verify
+  that gateway.
+- Do not expose ClickHouse HTTP or native ports publicly.
+- There is no project/token management, tenant isolation, retention policy, or
+  telemetry quota. Treat the deployment and its data as a single trusted
+  tenant; configure storage retention and backups outside the MVP.
+- Telemetry can contain secrets and personal data. Attribute and message
+  redaction is best-effort, not a substitute for minimizing sensitive data at
+  instrumentation and ingress.
+
+To run the packaged web application with Compose:
+
+```sh
+docker compose --profile web up -d --build
+```
+
+The web port remains bound to loopback. Put a properly configured trusted
+reverse proxy in front of it for remote UI access. The Compose profile does not
+add public TLS or authentication.
+
+## Environment variables
+
+| Variable | Used by | Description |
+|---|---|---|
+| `CLICKHOUSE_URL` | Next.js | ClickHouse HTTP URL; host process uses `http://localhost:8123`, Compose web uses `http://clickhouse:8123` |
+| `CLICKHOUSE_USER` | ClickHouse, Collector, Next.js | Local ClickHouse account |
+| `CLICKHOUSE_PASSWORD` | ClickHouse, Collector, Next.js | Local ClickHouse password |
+| `OTEL_SERVICE_NAME` | Instrumented app | Service identity attached to emitted spans |
+| `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` | Instrumented app | OTLP/HTTP traces endpoint |
+
+Never commit production credentials or real secrets.
+
+## Development checks
+
+From `apps/web`:
+
+```sh
+npm test
+npx tsc --noEmit
+npm run lint
+npm run build
+```
+
+Validate Compose configuration from the repository root:
+
+```sh
+docker compose config -q
+```
+
+## Project status and docs
+
+The [product vision](docs/product/vision.md), [MVP scope](docs/product/mvp-scope.md),
+architecture specification, and ADRs remain useful design history. The
+implemented routes and deployment behavior are documented here and in the
+[Node.js integration guide](docs/integrations/nodejs.md).

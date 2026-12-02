@@ -3,17 +3,11 @@
 
 import { useState } from "react";
 
-interface WaterfallRow {
-  traceId: string;
-  spanId: string;
-  parentSpanId: string | null;
-  name: string;
-  kind: string;
-  serviceName: string;
-  statusCode: string;
-  startTime: string;
-  durationNs: string;
-  startOffsetNs: string;
+import SpanInspector, {
+  type SpanInspectorData,
+} from "@/components/traces/span-inspector";
+
+interface WaterfallRow extends SpanInspectorData {
   endOffsetNs: string;
   depth: number;
   relationshipIssue?: "missing-parent" | "cycle";
@@ -26,6 +20,10 @@ interface WaterfallTimelineProps {
 
 function formatDuration(value: string): string {
   const ns = BigInt(value);
+
+  if (ns >= 1_000_000_000n) {
+    return `${(Number(ns) / 1_000_000_000).toFixed(3)} s`;
+  }
 
   if (ns >= 1_000_000n) {
     const hundredths = ns / 10_000n;
@@ -50,10 +48,10 @@ function getPercentage(value: string, total: string): number {
   const valueNs = BigInt(value);
   const totalNs = BigInt(total);
 
-  if (totalNs <= 0n) return 0;
+  if (totalNs <= 0n) {
+    return 0;
+  }
 
-  // Keep sufficient precision without converting large
-  // nanosecond values directly into JavaScript numbers.
   const scaled = (valueNs * 1_000_000n) / totalNs;
 
   return Number(scaled) / 10_000;
@@ -63,14 +61,12 @@ export default function WaterfallTimeline({
   rows,
   totalDurationNs,
 }: WaterfallTimelineProps) {
-  const [selectedSpanId, setSelectedSpanId] = useState<string | null>(
-    rows[0]?.spanId ?? null,
-  );
+  const [selectedSpanId, setSelectedSpanId] = useState<
+    string | null
+  >(rows[0]?.spanId ?? null);
 
   const selectedSpan =
     rows.find((row) => row.spanId === selectedSpanId) ?? null;
-
-  const totalDuration = formatDuration(totalDurationNs);
 
   return (
     <section className="space-y-5">
@@ -79,15 +75,19 @@ export default function WaterfallTimeline({
           <h2 className="text-lg font-semibold text-white">
             Waterfall Timeline
           </h2>
+
           <p className="mt-1 text-sm text-slate-400">
             Execution timeline of individual spans
           </p>
         </div>
 
         <div className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-2">
-          <span className="text-xs text-slate-400">Total duration</span>
+          <span className="text-xs text-slate-400">
+            Total duration
+          </span>
+
           <p className="font-mono text-sm text-white">
-            {totalDuration}
+            {formatDuration(totalDurationNs)}
           </p>
         </div>
       </div>
@@ -122,10 +122,16 @@ export default function WaterfallTimeline({
                   Math.max(0, 100 - left),
                 );
 
-                const isSelected = selectedSpanId === row.spanId;
+                const isSelected =
+                  selectedSpanId === row.spanId;
+                const httpStatus = Number(
+                  row.attributes["http.response.status_code"],
+                );
+                const isError =
+                  row.statusCode === "Error" || httpStatus >= 400;
 
                 const barColor =
-                  row.statusCode === "Error"
+                  isError
                     ? "bg-rose-500"
                     : row.kind === "Server"
                       ? "bg-blue-500"
@@ -135,7 +141,9 @@ export default function WaterfallTimeline({
                   <button
                     key={row.spanId}
                     type="button"
-                    onClick={() => setSelectedSpanId(row.spanId)}
+                    onClick={() =>
+                      setSelectedSpanId(row.spanId)
+                    }
                     aria-pressed={isSelected}
                     className={`grid w-full grid-cols-[230px_minmax(280px,1fr)_100px] items-center gap-4 rounded-lg px-2 py-3 text-left transition-colors ${
                       isSelected
@@ -157,10 +165,16 @@ export default function WaterfallTimeline({
                         <span className="truncate text-sm font-medium text-slate-200">
                           {row.name}
                         </span>
+                        {isError && (
+                          <span className="shrink-0 rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[9px] uppercase text-rose-300">
+                            Error
+                          </span>
+                        )}
                       </div>
 
                       <div className="mt-1 pl-4 text-[11px] text-slate-500">
                         {row.kind}
+
                         {row.relationshipIssue
                           ? ` · ${row.relationshipIssue}`
                           : ""}
@@ -205,69 +219,10 @@ export default function WaterfallTimeline({
         </div>
       )}
 
-      {selectedSpan && (
-        <div className="rounded-xl border border-slate-800 bg-[#101720] p-5">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <p className="text-xs uppercase tracking-wider text-slate-500">
-                Selected span
-              </p>
-
-              <h3 className="mt-1 text-lg font-semibold text-white">
-                {selectedSpan.name}
-              </h3>
-            </div>
-
-            <span className="rounded-md bg-slate-800 px-2.5 py-1 text-xs text-slate-300">
-              {selectedSpan.kind}
-            </span>
-          </div>
-
-          <div className="mt-5 grid gap-4 sm:grid-cols-2">
-            <div>
-              <p className="text-xs text-slate-500">Span ID</p>
-              <p className="mt-1 break-all font-mono text-xs text-slate-300">
-                {selectedSpan.spanId}
-              </p>
-            </div>
-
-            <div>
-              <p className="text-xs text-slate-500">Parent Span ID</p>
-              <p className="mt-1 break-all font-mono text-xs text-slate-300">
-                {selectedSpan.parentSpanId ?? "Root span"}
-              </p>
-            </div>
-
-            <div>
-              <p className="text-xs text-slate-500">Start offset</p>
-              <p className="mt-1 font-mono text-sm text-slate-300">
-                {formatDuration(selectedSpan.startOffsetNs)}
-              </p>
-            </div>
-
-            <div>
-              <p className="text-xs text-slate-500">Duration</p>
-              <p className="mt-1 font-mono text-sm text-slate-300">
-                {formatDuration(selectedSpan.durationNs)}
-              </p>
-            </div>
-
-            <div>
-              <p className="text-xs text-slate-500">Service</p>
-              <p className="mt-1 text-sm text-slate-300">
-                {selectedSpan.serviceName}
-              </p>
-            </div>
-
-            <div>
-              <p className="text-xs text-slate-500">Status</p>
-              <p className="mt-1 text-sm text-slate-300">
-                {selectedSpan.statusCode}
-              </p>
-            </div>
-          </div>
-        </div>
-      )}
+      <SpanInspector
+        span={selectedSpan}
+        onSelectSpan={setSelectedSpanId}
+      />
     </section>
   );
 }

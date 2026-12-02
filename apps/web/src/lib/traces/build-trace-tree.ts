@@ -47,45 +47,42 @@ export function buildTraceTree(
   }
 
   // 3. Detect and break circular parent relationships.
-  const states = new Map<string, "visiting" | "visited">();
-  const path: string[] = [];
-
-  function visit(spanId: string): void {
-    const state = states.get(spanId);
-
-    if (state === "visited") return;
-
-    if (state === "visiting") {
-      const cycleStart = path.lastIndexOf(spanId);
-      const cycleIds = path.slice(cycleStart);
-
-      // Break the cycle at a deterministic node.
-      const breakId = [...cycleIds].sort()[0];
-
-      parentIds.set(breakId, null);
-
-      const breakNode = nodes.get(breakId)!;
-      breakNode.relationshipIssue = "cycle";
-
-      cyclicSpanCount++;
-      return;
-    }
-
-    states.set(spanId, "visiting");
-    path.push(spanId);
-
-    const parentId = parentIds.get(spanId);
-
-    if (parentId) {
-      visit(parentId);
-    }
-
-    path.pop();
-    states.set(spanId, "visited");
-  }
+  const visited = new Set<string>();
 
   for (const spanId of nodes.keys()) {
-    visit(spanId);
+    if (visited.has(spanId)) continue;
+
+    const path: string[] = [];
+    const pathPositions = new Map<string, number>();
+    let currentId: string | null = spanId;
+
+    while (currentId && !visited.has(currentId)) {
+      const cycleStart = pathPositions.get(currentId);
+
+      if (cycleStart !== undefined) {
+        const cycleIds = path.slice(cycleStart);
+        const breakId = [...cycleIds].sort()[0];
+        parentIds.set(breakId, null);
+
+        const breakNode = nodes.get(breakId);
+
+        if (!breakNode) {
+          throw new Error(`Cycle span not found: ${breakId}`);
+        }
+
+        breakNode.relationshipIssue = "cycle";
+        cyclicSpanCount++;
+        break;
+      }
+
+      pathPositions.set(currentId, path.length);
+      path.push(currentId);
+      currentId = parentIds.get(currentId) ?? null;
+    }
+
+    for (const visitedId of path) {
+      visited.add(visitedId);
+    }
   }
 
   // 4. Connect children to their parents.
@@ -109,7 +106,13 @@ export function buildTraceTree(
   }
 
   // 5. Sort every level by start time.
-  function sortChildren(items: TraceSpanNode[]): void {
+  const pendingLevels = [roots];
+
+  while (pendingLevels.length > 0) {
+    const items = pendingLevels.pop();
+
+    if (!items) continue;
+
     items.sort(
       (a, b) =>
         a.startTime.localeCompare(b.startTime) ||
@@ -117,11 +120,11 @@ export function buildTraceTree(
     );
 
     for (const item of items) {
-      sortChildren(item.children);
+      if (item.children.length > 0) {
+        pendingLevels.push(item.children);
+      }
     }
   }
-
-  sortChildren(roots);
 
   return {
     roots,

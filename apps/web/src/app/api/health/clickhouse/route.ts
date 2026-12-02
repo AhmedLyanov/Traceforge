@@ -1,7 +1,7 @@
 
 import { NextResponse } from "next/server";
 import { clickhouse } from "@/lib/clickhouse";
-
+import { logServerError } from "@/lib/server/log-error";
 
 export async function GET() {
   const startedAt = Date.now();
@@ -27,7 +27,7 @@ export async function GET() {
       latencyMs: Date.now() - startedAt,
     });
   } catch (error) {
-    console.error("[ClickHouse Health Check]", error);
+    logServerError("[ClickHouse Health Check]", error);
 
     return NextResponse.json(
       {

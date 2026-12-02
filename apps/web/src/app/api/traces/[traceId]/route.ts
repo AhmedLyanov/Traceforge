@@ -3,7 +3,9 @@ import { NextResponse } from "next/server";
 
 import { traceRepository } from "@/lib/repositories/trace.repository";
 import { buildTraceTree } from "@/lib/traces/build-trace-tree";
+import { buildTraceDiagnostics } from "@/lib/traces/build-trace-diagnostics";
 import { buildWaterfall } from "@/lib/traces/build-waterfall";
+import { logServerError } from "@/lib/server/log-error";
 
 interface RouteContext {
   params: Promise<{
@@ -54,6 +56,10 @@ export async function GET(
       orphanedSpanCount,
       cyclicSpanCount,
     } = buildTraceTree(spans);
+    const diagnostics = buildTraceDiagnostics(spans, {
+      orphanedSpanCount,
+      cyclicSpanCount,
+    });
 
     // 6. Calculate Waterfall Timeline data.
     const waterfall = buildWaterfall(roots);
@@ -65,16 +71,13 @@ export async function GET(
       totalSpans: spans.length,
       rootSpanCount: roots.length,
 
-      diagnostics: {
-        orphanedSpanCount,
-        cyclicSpanCount,
-      },
+      diagnostics,
 
       roots,
       waterfall,
     });
   } catch (error) {
-    console.error("[Trace API] Failed to retrieve trace:", error);
+    logServerError("[Trace API] Failed to retrieve trace", error);
 
     return NextResponse.json(
       {
